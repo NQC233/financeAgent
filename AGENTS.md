@@ -63,5 +63,5 @@ PostgreSQL + file storage + LLM API
 - Do not implement a stage until the spec has been reviewed and accepted by the user.
 - Implementation may be delegated to other agents, but they must follow the accepted spec and avoid unplanned scope expansion.
 - Codex is responsible for reviewing and accepting implementation results against the spec.
-- Only after review and verification pass should Codex mark the corresponding item complete in `checklist.md`.
+- Only after review and verification pass should Codex mark the corresponding item complete in `docs/checklist.md`.
 - Real personal bill files must never be committed. Commit only sanitized samples or structural fixtures.
