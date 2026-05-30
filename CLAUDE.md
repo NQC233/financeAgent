@@ -54,3 +54,14 @@ PostgreSQL + file storage + LLM API
 - Use `chinese-git-workflow` and `chinese-commit-conventions` for git operations — commit messages in Chinese.
 - Use `verification-before-completion` before claiming any work is done.
 - Worktree directory for isolated development: `.worktrees/` (already gitignored).
+
+## Spec Coding Workflow
+
+- Every small development stage must start with a written spec before implementation.
+- Specs should be created under `docs/specs/` and follow `docs/spec-template.md`.
+- A spec must define the goal, non-goals, input/output contracts, affected files, implementation notes, tests, and acceptance checklist.
+- Do not implement a stage until the spec has been reviewed and accepted by the user.
+- Implementation may be delegated to other agents, but they must follow the accepted spec and avoid unplanned scope expansion.
+- Codex is responsible for reviewing and accepting implementation results against the spec.
+- Only after review and verification pass should Codex mark the corresponding item complete in `checklist.md`.
+- Real personal bill files must never be committed. Commit only sanitized samples or structural fixtures.
