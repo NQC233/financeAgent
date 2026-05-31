@@ -11,6 +11,10 @@ from openpyxl import load_workbook
 from finance_core.models import Direction, SourceType, TransactionRecord
 
 QIANJI_EXPORT_HEADERS = {"ID", "时间", "分类", "二级分类", "类型", "金额", "币种", "账户1", "账户2", "备注"}
+# Qianji Pro adds extra fields — we accept them but don't require them
+QIANJI_PRO_EXTRA_FIELDS = {
+    "已报销", "手续费", "优惠券", "记账者", "账单标记", "标签", "账单图片", "关联账单",
+}
 QIANJI_TEMPLATE_HEADERS = {"时间", "分类", "二级分类", "类型", "金额", "账户1", "账户2", "备注", "账单标记"}
 ALIPAY_HEADERS = {"交易时间", "交易分类", "交易对方", "商品说明", "收/支", "金额", "收/付款方式", "交易状态"}
 WECHAT_HEADERS = {"交易时间", "交易类型", "交易对方", "商品", "收/支", "金额(元)", "支付方式", "当前状态"}
@@ -115,6 +119,11 @@ def _parse_wechat_xlsx(path: Path) -> list[TransactionRecord]:
 
 
 def _parse_qianji_export_row(row: dict[str, object]) -> TransactionRecord:
+    # Currency check — reject non-CNY
+    currency = str(row.get("币种", "")).strip()
+    if currency and currency != "CNY":
+        raise ValueError("检测到暂不支持的币种")
+
     direction = _parse_direction(str(row.get("类型", "")))
     category = str(row.get("分类", "")).strip()
     description = str(row.get("备注", "")).strip()

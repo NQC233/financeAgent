@@ -45,6 +45,7 @@ logs/
 uploads/
 temp/
 tmp/
+.tmp/
 
 # Coverage
 htmlcov/

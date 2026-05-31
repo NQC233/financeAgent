@@ -1,0 +1,58 @@
+{
+  "account_mapping": {
+    "default_account": "待确认账户",
+    "source_defaults": {
+      "wechat": "微信零钱",
+      "alipay": "支付宝余额"
+    },
+    "exact": {
+      "wechat:零钱": "微信零钱",
+      "wechat:零钱通": "微信零钱通",
+      "alipay:余额": "支付宝余额",
+      "alipay:余额宝": "余额宝",
+      "alipay:花呗": "花呗"
+    },
+    "contains": [
+      {
+        "source": "alipay",
+        "keyword": "招商银行",
+        "account": "招商银行卡"
+      },
+      {
+        "source": "wechat",
+        "keyword": "银行卡",
+        "account": "银行卡"
+      }
+    ]
+  },
+  "category_rules": [
+    {
+      "keywords": ["早餐", "餐饮", "饭店", "咖啡", "外卖"],
+      "category": "餐饮",
+      "subcategory": ""
+    },
+    {
+      "keywords": ["地铁", "公交", "打车", "停车"],
+      "category": "交通",
+      "subcategory": ""
+    },
+    {
+      "keywords": ["超市", "便利店", "淘宝", "拼多多", "京东"],
+      "category": "购物",
+      "subcategory": ""
+    }
+  ],
+  "special_flow_policy": {
+    "退款": "report_only",
+    "转账": "exclude_missing",
+    "红包": "report_only",
+    "提现": "exclude_missing",
+    "手续费": "include_expense",
+    "群收款": "report_only"
+  },
+  "weak_match": {
+    "mode": "suggest_only",
+    "max_days": 3,
+    "min_keyword_length": 2
+  }
+}

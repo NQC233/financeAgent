@@ -104,4 +104,4 @@ def test_exports_missing_transactions_using_qianji_v10_template_order() -> None:
 
     lines = csv_text.splitlines()
     assert lines[0] == "时间,分类,二级分类,类型,金额,账户1,账户2,备注,账单标记,手续费,优惠券,标签,账单图片"
-    assert lines[1] == "2026/5/26 08:30,待分类,,支出,36.80,招商银行储蓄卡,,示例早餐店 示例早餐 来源:alipay,,,,,"
+    assert lines[1] == "2026/5/26 08:30,餐饮,,支出,36.80,招商银行卡,,示例早餐店 示例早餐 来源:alipay,,,,,"
