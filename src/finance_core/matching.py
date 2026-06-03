@@ -36,10 +36,11 @@ def reconcile_transactions(
     """Reconcile external transactions against Qianji records with one-to-one matching.
 
     For each external transaction, attempt strong → medium → weak match
-    against **all** Qianji records.  If the best-matching Qianji record has
-    already been claimed by a previous external transaction, the result is
-    converted to UNMATCHED with a reason indicating the duplicate was
-    prevented.  Callers can count such results via
+    against **all** Qianji records.  Already-claimed Qianji records are
+    excluded from candidate selection so that the matcher finds the next
+    available candidate at the same level.  If no candidates remain at any
+    level, the result is UNMATCHED with a reason indicating the duplicate
+    was prevented.  Callers can count such results via
     ``"已被其他外部流水占用" in result.reason``.
     """
     if config is None:
@@ -50,27 +51,18 @@ def reconcile_transactions(
     results: list[MatchResult] = []
 
     for external in external_transactions:
-        # Match against ALL Qianji records (not pre-filtered) so we can
-        # detect when an external *would have* matched an already-claimed one.
-        result = _match_one_with_config(qianji_transactions, external, config)
+        # Pass already-used Qianji IDs so _match_one_with_config skips them
+        # and falls back to the next available candidate at each level.
+        result = _match_one_with_config(
+            qianji_transactions, external, config, exclude_ids=used_qianji_ids
+        )
 
         if result.qianji is not None and result.level in (
             MatchLevel.STRONG,
             MatchLevel.MEDIUM,
             MatchLevel.WEAK,
         ):
-            qj_id = id(result.qianji)
-            if qj_id not in used_qianji_ids:
-                used_qianji_ids.add(qj_id)
-            else:
-                # This Qianji record was already claimed — prevent duplicate
-                result = MatchResult(
-                    external,
-                    None,
-                    MatchLevel.UNMATCHED,
-                    "匹配的钱迹流水已被其他外部流水占用",
-                    weak_match_candidates=result.weak_match_candidates,
-                )
+            used_qianji_ids.add(id(result.qianji))
 
         results.append(result)
 
@@ -176,14 +168,28 @@ def _match_one_with_config(
     qianji_transactions: list[TransactionRecord],
     external: TransactionRecord,
     config: RulesConfig,
+    exclude_ids: set[int] | None = None,
 ) -> MatchResult:
-    """Match a single external transaction with config-aware weak matching."""
-    # ── Strong match: same amount, direction, date ───────────────────
-    candidates = [
+    """Match a single external transaction with config-aware weak matching.
+
+    Args:
+        exclude_ids: ``id()`` values of Qianji records already claimed by
+            previous external transactions.  These are skipped so the matcher
+            finds the next available candidate at each level.
+    """
+    if exclude_ids is None:
+        exclude_ids = set()
+
+    # ── Pre-compute all amount+direction candidates (before exclusion) ──
+    # Used later to detect the "all candidates excluded" case.
+    _all_amount_dir = [
         item
         for item in qianji_transactions
         if item.amount == external.amount and item.direction is external.direction
     ]
+    candidates = [item for item in _all_amount_dir if id(item) not in exclude_ids]
+
+    # ── Strong match: same amount, direction, date ───────────────────
     for candidate in candidates:
         if candidate.transaction_time.date() == external.transaction_time.date():
             return MatchResult(
@@ -202,17 +208,27 @@ def _match_one_with_config(
     # ── Weak match: candidates from keyword intersection ─────────────
     if config.weak_match_mode != "off":
         weak_candidates = find_weak_match_candidates(external, qianji_transactions, config)
+        # Build full candidate list for reporting, then filter out already-used
+        # ones when selecting the best match.
         wc_list = [
             {"external": wc.external, "qianji": wc.qianji, "reason": wc.reason}
             for wc in weak_candidates
         ]
-        if weak_candidates and config.weak_match_mode == "confirm":
-            best = weak_candidates[0]
+        available_weak = [wc for wc in weak_candidates if id(wc.qianji) not in exclude_ids]
+        if available_weak and config.weak_match_mode == "confirm":
+            best = available_weak[0]
             return MatchResult(
                 external, best.qianji, MatchLevel.WEAK, best.reason,
                 weak_match_candidates=wc_list,
             )
         elif weak_candidates:
+            if not available_weak:
+                # All weak candidates were already claimed by earlier externals
+                return MatchResult(
+                    external, None, MatchLevel.UNMATCHED,
+                    "匹配的钱迹流水已被其他外部流水占用",
+                    weak_match_candidates=wc_list,
+                )
             # suggest_only: still report as unmatched but note weak candidates
             return MatchResult(
                 external,
@@ -221,6 +237,17 @@ def _match_one_with_config(
                 f"未匹配，但发现 {len(weak_candidates)} 个弱匹配候选",
                 weak_match_candidates=wc_list,
             )
+
+    # ── Determine UNMATCHED reason ────────────────────────────────────
+    # Check if strong/medium candidates existed but were all excluded
+    if _all_amount_dir and not candidates:
+        for item in _all_amount_dir:
+            days = abs((item.transaction_time.date() - external.transaction_time.date()).days)
+            if days <= 1:
+                return MatchResult(
+                    external, None, MatchLevel.UNMATCHED,
+                    "匹配的钱迹流水已被其他外部流水占用",
+                )
 
     return MatchResult(
         external, None, MatchLevel.UNMATCHED,

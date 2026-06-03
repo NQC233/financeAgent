@@ -63,7 +63,10 @@ def classify_transaction_treatment(
         )
 
     # ── 3. Fee expense ────────────────────────────────────────────────
-    if is_fee_expense(transaction, config):
+    # Skip fee check for special types where remarks may contain embedded
+    # fee info that describes the fee component rather than the transaction
+    # itself (e.g. 提现 remark "服务费¥0.90" is about the fee, not the txn).
+    if not _is_non_fee_special_type(transaction) and is_fee_expense(transaction, config):
         return TransactionTreatment(
             treatment_type="fee_expense",
             suggested_account=_get_default_account(transaction, config),
@@ -258,6 +261,26 @@ def _get_default_account(
     if source_key in config.source_defaults:
         return config.source_defaults[source_key]
     return config.default_account
+
+
+def _is_non_fee_special_type(transaction: TransactionRecord) -> bool:
+    """Check if the transaction's special_type indicates it's a non-fee flow.
+
+    For special types like 提现 (withdrawal), 转账 (transfer), 红包 (red packet),
+    etc., fee keywords found in remarks (e.g. "服务费¥0.90") describe the fee
+    component of the transaction rather than indicating the transaction itself
+    is a fee.  These should not trigger ``fee_expense`` classification.
+    """
+    return transaction.special_type in _NON_FEE_SPECIAL_TYPES
+
+
+_NON_FEE_SPECIAL_TYPES: frozenset[str] = frozenset({
+    "提现",
+    "转账",
+    "红包",
+    "群收款",
+    "退款",
+})
 
 
 def _build_search_text(transaction: TransactionRecord) -> str:
