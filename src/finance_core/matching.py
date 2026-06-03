@@ -14,8 +14,18 @@ from finance_core.rules import (
     resolve_special_policy,
     suggest_category,
 )
+from finance_core.transaction_rules import classify_transaction_treatment
 
 EXCLUDED_MISSING_TYPES = {"退款", "转账", "红包", "提现", "群收款"}
+
+# Treatment types that should NOT enter the missing-import CSV
+_NON_MISSING_TREATMENTS = {
+    "delayed_credit",
+    "credit_repayment",
+    "transfer_candidate",
+    "zero_amount",
+    "manual_source",
+}
 
 
 def reconcile_transactions(
@@ -23,18 +33,47 @@ def reconcile_transactions(
     external_transactions: list[TransactionRecord],
     config: RulesConfig | None = None,
 ) -> list[MatchResult]:
-    """Reconcile external transactions against Qianji records.
+    """Reconcile external transactions against Qianji records with one-to-one matching.
 
-    For each external transaction, attempt strong → medium → weak match.
-    Returns one ``MatchResult`` per external transaction.
+    For each external transaction, attempt strong → medium → weak match
+    against **all** Qianji records.  If the best-matching Qianji record has
+    already been claimed by a previous external transaction, the result is
+    converted to UNMATCHED with a reason indicating the duplicate was
+    prevented.  Callers can count such results via
+    ``"已被其他外部流水占用" in result.reason``.
     """
     if config is None:
         config = RulesConfig()
 
+    # Track which Qianji transactions have already been matched
+    used_qianji_ids: set[int] = set()
     results: list[MatchResult] = []
+
     for external in external_transactions:
+        # Match against ALL Qianji records (not pre-filtered) so we can
+        # detect when an external *would have* matched an already-claimed one.
         result = _match_one_with_config(qianji_transactions, external, config)
+
+        if result.qianji is not None and result.level in (
+            MatchLevel.STRONG,
+            MatchLevel.MEDIUM,
+            MatchLevel.WEAK,
+        ):
+            qj_id = id(result.qianji)
+            if qj_id not in used_qianji_ids:
+                used_qianji_ids.add(qj_id)
+            else:
+                # This Qianji record was already claimed — prevent duplicate
+                result = MatchResult(
+                    external,
+                    None,
+                    MatchLevel.UNMATCHED,
+                    "匹配的钱迹流水已被其他外部流水占用",
+                    weak_match_candidates=result.weak_match_candidates,
+                )
+
         results.append(result)
+
     return results
 
 
@@ -50,6 +89,7 @@ def find_missing_transactions(
         - Weak matches only count if ``weak_match_mode == "confirm"``
         - Direction is EXPENSE (or INCOME for ``include_expense`` special types)
         - Special flow policy allows it (not ``exclude_missing`` or ``report_only``)
+        - Spec 3.5: treatment type allows it (not delayed_credit, credit_repayment, etc.)
     """
     if config is None:
         config = RulesConfig()
@@ -66,30 +106,66 @@ def find_missing_transactions(
         if match.level is MatchLevel.WEAK and config.weak_match_mode == "confirm":
             continue
 
-        # Normal consumption: always eligible for missing if unmatched expense
-        if transaction.special_type == "普通消费":
-            if transaction.direction is not Direction.EXPENSE:
+        # ── Spec 3.5: classify treatment ───────────────────────────────
+        treatment = classify_transaction_treatment(transaction, config, is_external=True)
+
+        # Non-missing treatments: skip entirely
+        if treatment.treatment_type in _NON_MISSING_TREATMENTS:
+            continue
+
+        # Zero amount with "include" policy: enter normal flow
+        if treatment.treatment_type == "zero_amount":
+            # Only include if policy is "include"
+            policy = config.zero_amount_policy.get("external_zero_amount", "report_only")
+            if policy != "include":
                 continue
-        else:
-            # Apply special flow policy for actual special types
+            # Fall through to normal processing
+
+        # ── Legacy special flow policy (for backwards compatibility) ──
+        if transaction.special_type != "普通消费":
             policy = resolve_special_policy(transaction, config)
             if policy in ("exclude_missing", "report_only"):
                 continue
-            # For include_expense: only expense transactions
             if policy == "include_expense" and transaction.direction is not Direction.EXPENSE:
                 continue
 
-        # Use rules for account and category suggestions
-        account_result = map_account(transaction, config)
-        category_result = suggest_category(transaction, config)
+        # Normal consumption: always eligible for missing if unmatched expense
+        if transaction.special_type == "普通消费" and treatment.treatment_type == "normal_expense":
+            if transaction.direction is not Direction.EXPENSE:
+                continue
+        elif (
+            transaction.special_type == "普通消费"
+            and treatment.treatment_type == "fee_expense"
+        ):
+            # Fee expense: use treatment's suggested category/account
+            pass
+        elif transaction.special_type != "普通消费":
+            # Already handled by special flow policy above
+            pass
+
+        # ── Build MissingTransaction with treatment-aware suggestions ──
+        suggested_account = treatment.suggested_account
+        suggested_category = treatment.suggested_category
+        suggested_subcategory = treatment.suggested_subcategory
+
+        # If treatment didn't provide account, fall back to account mapping
+        if not suggested_account:
+            account_result = map_account(transaction, config)
+            suggested_account = account_result.account
+
+        # If treatment didn't provide category, fall back to category suggestion
+        if not suggested_category:
+            category_result = suggest_category(transaction, config)
+            suggested_category = category_result.category
+            suggested_subcategory = category_result.subcategory
 
         results.append(
             MissingTransaction(
                 transaction=transaction,
-                suggested_qianji_category=category_result.category,
-                suggested_qianji_subcategory=category_result.subcategory,
-                suggested_account=account_result.account,
-                suggested_note=_build_note(transaction, account_result, category_result),
+                suggested_qianji_category=suggested_category,
+                suggested_qianji_subcategory=suggested_subcategory,
+                suggested_account=suggested_account,
+                suggested_note=_build_note(transaction),
             )
         )
 
@@ -152,11 +228,7 @@ def _match_one_with_config(
     )
 
 
-def _build_note(
-    transaction: TransactionRecord,
-    account_result=None,
-    category_result=None,
-) -> str:
+def _build_note(transaction: TransactionRecord) -> str:
     parts = [transaction.counterparty, transaction.description, f"来源:{_source_label(transaction)}"]
     return " ".join(part for part in parts if part)
 

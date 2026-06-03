@@ -54,5 +54,25 @@
     "mode": "suggest_only",
     "max_days": 3,
     "min_keyword_length": 2
+  },
+  "credit_accounts": {
+    "accounts": {
+      "huabei": "花呗",
+      "jd_baitiao": "京东白条",
+      "meituan_monthly": "美团月付"
+    },
+    "manual_sources": ["jd_baitiao", "meituan_monthly"],
+    "delayed_keywords": ["等待确认收货", "待入账", "先用后付", "确认收货后付款"],
+    "repayment_keywords": ["还款", "自动还款", "主动还款", "信用购还款"]
+  },
+  "transfer_rules": {
+    "slash_direction_as_transfer_candidate": true,
+    "transfer_keywords": ["转账", "提现", "转入银行卡", "转出到银行卡"],
+    "fee_keywords": ["手续费", "服务费"],
+    "fee_category": "手续费",
+    "fee_subcategory": ""
+  },
+  "zero_amount_policy": {
+    "external_zero_amount": "report_only"
   }
 }

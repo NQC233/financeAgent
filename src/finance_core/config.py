@@ -7,6 +7,7 @@ from finance_core.models import RulesConfig
 
 _VALID_POLICIES = {"exclude_missing", "report_only", "include_expense"}
 _VALID_WEAK_MODES = {"off", "suggest_only", "confirm"}
+_VALID_ZERO_AMOUNT_POLICIES = {"exclude", "report_only", "include"}
 
 
 def load_rules_config(path: str | Path | None) -> RulesConfig:
@@ -173,6 +174,127 @@ def _build_config(data: dict) -> RulesConfig:
             if min_keyword_length < 1:
                 raise ValueError("weak_match.min_keyword_length 必须 >= 1")
 
+    # ── Spec 3.5: credit_accounts ─────────────────────────────────────
+    credit_accounts = defaults.credit_accounts
+    if "credit_accounts" in data:
+        ca_data = data["credit_accounts"]
+        if not isinstance(ca_data, dict):
+            raise ValueError("credit_accounts 必须是 JSON 对象")
+
+        # Merge accounts
+        accounts = dict(defaults.credit_accounts.get("accounts", {}))
+        if "accounts" in ca_data:
+            accts = ca_data["accounts"]
+            if not isinstance(accts, dict):
+                raise ValueError("credit_accounts.accounts 必须是 JSON 对象")
+            accounts.update({str(k): str(v) for k, v in accts.items()})
+
+        # manual_sources
+        manual_sources = list(defaults.credit_accounts.get("manual_sources", []))
+        if "manual_sources" in ca_data:
+            ms = ca_data["manual_sources"]
+            if not isinstance(ms, list):
+                raise ValueError("credit_accounts.manual_sources 必须是 JSON 数组")
+            manual_sources = [str(s) for s in ms]
+
+        # delayed_keywords
+        delayed_keywords = list(
+            defaults.credit_accounts.get("delayed_keywords", [])
+        )
+        if "delayed_keywords" in ca_data:
+            dk = ca_data["delayed_keywords"]
+            if not isinstance(dk, list):
+                raise ValueError("credit_accounts.delayed_keywords 必须是 JSON 数组")
+            delayed_keywords = [str(k) for k in dk]
+
+        # repayment_keywords
+        repayment_keywords = list(
+            defaults.credit_accounts.get("repayment_keywords", [])
+        )
+        if "repayment_keywords" in ca_data:
+            rk = ca_data["repayment_keywords"]
+            if not isinstance(rk, list):
+                raise ValueError("credit_accounts.repayment_keywords 必须是 JSON 数组")
+            repayment_keywords = [str(k) for k in rk]
+
+        credit_accounts = {
+            "accounts": accounts,
+            "manual_sources": manual_sources,
+            "delayed_keywords": delayed_keywords,
+            "repayment_keywords": repayment_keywords,
+        }
+
+    # ── Spec 3.5: transfer_rules ──────────────────────────────────────
+    transfer_rules = defaults.transfer_rules
+    if "transfer_rules" in data:
+        tr_data = data["transfer_rules"]
+        if not isinstance(tr_data, dict):
+            raise ValueError("transfer_rules 必须是 JSON 对象")
+
+        slash = bool(
+            tr_data.get(
+                "slash_direction_as_transfer_candidate",
+                defaults.transfer_rules.get("slash_direction_as_transfer_candidate", True),
+            )
+        )
+
+        transfer_keywords = list(
+            defaults.transfer_rules.get("transfer_keywords", [])
+        )
+        if "transfer_keywords" in tr_data:
+            tk = tr_data["transfer_keywords"]
+            if not isinstance(tk, list):
+                raise ValueError("transfer_rules.transfer_keywords 必须是 JSON 数组")
+            transfer_keywords = [str(k) for k in tk]
+
+        fee_keywords = list(defaults.transfer_rules.get("fee_keywords", []))
+        if "fee_keywords" in tr_data:
+            fk = tr_data["fee_keywords"]
+            if not isinstance(fk, list):
+                raise ValueError("transfer_rules.fee_keywords 必须是 JSON 数组")
+            fee_keywords = [str(k) for k in fk]
+
+        fee_category = str(
+            tr_data.get(
+                "fee_category",
+                defaults.transfer_rules.get("fee_category", "手续费"),
+            )
+        )
+        fee_subcategory = str(
+            tr_data.get(
+                "fee_subcategory",
+                defaults.transfer_rules.get("fee_subcategory", ""),
+            )
+        )
+
+        transfer_rules = {
+            "slash_direction_as_transfer_candidate": slash,
+            "transfer_keywords": transfer_keywords,
+            "fee_keywords": fee_keywords,
+            "fee_category": fee_category,
+            "fee_subcategory": fee_subcategory,
+        }
+
+    # ── Spec 3.5: zero_amount_policy ──────────────────────────────────
+    zero_amount_policy = defaults.zero_amount_policy
+    if "zero_amount_policy" in data:
+        za_data = data["zero_amount_policy"]
+        if not isinstance(za_data, dict):
+            raise ValueError("zero_amount_policy 必须是 JSON 对象")
+
+        ext_policy = str(
+            za_data.get(
+                "external_zero_amount",
+                defaults.zero_amount_policy.get("external_zero_amount", "report_only"),
+            )
+        )
+        if ext_policy not in _VALID_ZERO_AMOUNT_POLICIES:
+            raise ValueError(
+                f"zero_amount_policy.external_zero_amount 无效值 '{ext_policy}'，"
+                f"有效值: {', '.join(sorted(_VALID_ZERO_AMOUNT_POLICIES))}"
+            )
+        zero_amount_policy = {"external_zero_amount": ext_policy}
+
     return RulesConfig(
         default_account=default_account,
         source_defaults=source_defaults,
@@ -183,6 +305,9 @@ def _build_config(data: dict) -> RulesConfig:
         weak_match_mode=weak_mode,
         weak_match_max_days=max_days,
         weak_match_min_keyword_length=min_keyword_length,
+        credit_accounts=credit_accounts,
+        transfer_rules=transfer_rules,
+        zero_amount_policy=zero_amount_policy,
     )
 
 

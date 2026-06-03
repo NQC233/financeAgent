@@ -6,11 +6,15 @@ from decimal import Decimal
 from finance_core.models import (
     BalanceCheckResult,
     CashflowSummary,
+    CreditAccountStats,
     LiabilitySummary,
     MissingTransaction,
     MonthlyAlert,
+    OneToOneMatchStats,
     RulesConfig,
     TransactionRecord,
+    TransferStats,
+    ZeroAmountStats,
 )
 
 EXCLUDED_SPECIAL_TYPES = {"退款", "转账", "红包", "提现", "群收款"}
@@ -47,6 +51,11 @@ def build_markdown_report(
     spending_by_category: list[dict] | None = None,
     alerts: list[MonthlyAlert] | None = None,
     saving_rate: dict | None = None,
+    # ── Spec 3.5: credit, transfer & matching additions ───────────────
+    credit_account_stats: CreditAccountStats | None = None,
+    transfer_stats: TransferStats | None = None,
+    zero_amount_stats: ZeroAmountStats | None = None,
+    one_to_one_match_stats: OneToOneMatchStats | None = None,
 ) -> str:
     """Generate the monthly financial report in Markdown."""
     if config is None:
@@ -65,6 +74,14 @@ def build_markdown_report(
         spending_by_category = []
     if alerts is None:
         alerts = []
+    if credit_account_stats is None:
+        credit_account_stats = CreditAccountStats()
+    if transfer_stats is None:
+        transfer_stats = TransferStats()
+    if zero_amount_stats is None:
+        zero_amount_stats = ZeroAmountStats()
+    if one_to_one_match_stats is None:
+        one_to_one_match_stats = OneToOneMatchStats()
 
     lines: list[str] = []
 
@@ -148,6 +165,34 @@ def build_markdown_report(
         lines.append("无负债账户。")
     else:
         lines.append("未提供余额输入，无法统计负债。")
+    lines.append("")
+
+    # ── 3b. Spec 3.5: 信用账户处理摘要 ──────────────────────────────────
+    lines.append("## 信用账户处理摘要")
+    lines.append("")
+    has_credit = (
+        credit_account_stats.huabei_expense_confirmed > 0
+        or credit_account_stats.delayed_report_only > 0
+        or credit_account_stats.manual_source_skipped > 0
+        or credit_account_stats.repayment_transfer > 0
+    )
+    if has_credit:
+        lines.append("| 项目 | 笔数 |")
+        lines.append("| --- | --- |")
+        lines.append(
+            f"| 花呗已确认消费 | {credit_account_stats.huabei_expense_confirmed} |"
+        )
+        lines.append(
+            f"| 延期入账/待确认（仅报告） | {credit_account_stats.delayed_report_only} |"
+        )
+        lines.append(
+            f"| 手动来源跳过（白条/月付） | {credit_account_stats.manual_source_skipped} |"
+        )
+        lines.append(
+            f"| 还款转账 | {credit_account_stats.repayment_transfer} |"
+        )
+    else:
+        lines.append("本月无信用账户相关流水。")
     lines.append("")
 
     # ── 4. 收入支出 ──────────────────────────────────────────────────
@@ -400,7 +445,71 @@ def build_markdown_report(
         lines.append("无特殊流水。")
     lines.append("")
 
-    # 8k. 输出文件
+    # 8k. Spec 3.5: 还款转账与转账候选
+    lines.append("### 还款转账与转账候选")
+    lines.append("")
+    has_transfer = (
+        transfer_stats.slash_direction_candidates > 0
+        or transfer_stats.repayment_transfers > 0
+        or transfer_stats.fee_expenses > 0
+    )
+    if has_transfer:
+        lines.append("| 项目 | 笔数 |")
+        lines.append("| --- | --- |")
+        lines.append(
+            f"| 微信 / 方向转账候选 | {transfer_stats.slash_direction_candidates} |"
+        )
+        lines.append(
+            f"| 还款转账 | {transfer_stats.repayment_transfers} |"
+        )
+        lines.append(
+            f"| 手续费支出 | {transfer_stats.fee_expenses} |"
+        )
+    else:
+        lines.append("本月无转账候选或手续费支出。")
+    lines.append("")
+
+    # 8l. Spec 3.5: 0 元流水统计
+    lines.append("### 0 元流水统计")
+    lines.append("")
+    if zero_amount_stats.external_zero_amount > 0:
+        lines.append("| 项目 | 笔数 |")
+        lines.append("| --- | --- |")
+        lines.append(
+            f"| 外部 0 元流水 | {zero_amount_stats.external_zero_amount} |"
+        )
+        lines.append(
+            f"| 仅报告（不进入疑似漏记） | {zero_amount_stats.report_only} |"
+        )
+        if zero_amount_stats.included > 0:
+            lines.append(
+                f"| 参与正常匹配 | {zero_amount_stats.included} |"
+            )
+    else:
+        lines.append("本月无外部 0 元流水。")
+    lines.append("")
+
+    # 8m. Spec 3.5: 一对一匹配统计
+    lines.append("### 一对一匹配统计")
+    lines.append("")
+    if one_to_one_match_stats.matched_external > 0:
+        lines.append("| 项目 | 笔数 |")
+        lines.append("| --- | --- |")
+        lines.append(
+            f"| 已匹配外部流水 | {one_to_one_match_stats.matched_external} |"
+        )
+        lines.append(
+            f"| 唯一匹配钱迹流水 | {one_to_one_match_stats.unique_qianji_matched} |"
+        )
+        if one_to_one_match_stats.duplicate_prevented > 0:
+            lines.append(
+                f"| 阻止重复匹配 | {one_to_one_match_stats.duplicate_prevented} |"
+            )
+    else:
+        lines.append("本月无外部流水匹配记录。")
+    lines.append("")
+
+    # 8n. 输出文件
     lines.append("### 输出文件")
     lines.append("")
     for label, filename in output_files.items():
@@ -427,6 +536,10 @@ def build_markdown_report(
     lines.append("- 本阶段不接入 LLM，报告仅包含规则统计和基础说明。")
     lines.append("- 本阶段不解析 ZIP、加密压缩包、京东白条或美团月付账单。")
     lines.append("- 钱迹专业版的图片、关联账单、记账者、标签等扩展字段本阶段只做兼容和隐私保护，不进入统计模型。")
+    lines.append("- 信用账户（花呗、白条、月付）处理依赖关键词匹配，不解析结构化账单或账单周期。")
+    lines.append("- 微信 / 方向转账候选需用户人工确认，不自动判断转账目标账户。")
+    lines.append("- 白条、月付消费默认以钱迹手动记录为准，不自动从外部账单补录。")
+    lines.append("- 花呗延期入账流水（等待确认收货等）仅报告不补录，避免重复记账。")
     lines.append("")
 
     return "\n".join(lines)
@@ -456,6 +569,11 @@ def build_summary_json(
     spending_by_category_data: list[dict] | None = None,
     saving_rate_data: dict | None = None,
     alerts_data: list[dict] | None = None,
+    # ── Spec 3.5: credit, transfer & matching additions ───────────────
+    credit_account_stats_data: dict | None = None,
+    transfer_stats_data: dict | None = None,
+    zero_amount_stats_data: dict | None = None,
+    one_to_one_match_stats_data: dict | None = None,
 ) -> dict:
     """Generate sanitized JSON summary.
 
@@ -567,6 +685,47 @@ def build_summary_json(
         result["alerts"] = alerts_data
     else:
         result["alerts"] = []
+
+    # ── Spec 3.5: credit account stats ────────────────────────────────
+    if credit_account_stats_data is not None:
+        result["credit_account_stats"] = credit_account_stats_data
+    else:
+        result["credit_account_stats"] = {
+            "huabei_expense_confirmed": 0,
+            "delayed_report_only": 0,
+            "manual_source_skipped": 0,
+            "repayment_transfer": 0,
+        }
+
+    # ── Spec 3.5: transfer stats ──────────────────────────────────────
+    if transfer_stats_data is not None:
+        result["transfer_stats"] = transfer_stats_data
+    else:
+        result["transfer_stats"] = {
+            "slash_direction_candidates": 0,
+            "repayment_transfers": 0,
+            "fee_expenses": 0,
+        }
+
+    # ── Spec 3.5: zero amount stats ───────────────────────────────────
+    if zero_amount_stats_data is not None:
+        result["zero_amount_stats"] = zero_amount_stats_data
+    else:
+        result["zero_amount_stats"] = {
+            "external_zero_amount": 0,
+            "report_only": 0,
+            "included": 0,
+        }
+
+    # ── Spec 3.5: one-to-one match stats ──────────────────────────────
+    if one_to_one_match_stats_data is not None:
+        result["one_to_one_match_stats"] = one_to_one_match_stats_data
+    else:
+        result["one_to_one_match_stats"] = {
+            "matched_external": 0,
+            "unique_qianji_matched": 0,
+            "duplicate_prevented": 0,
+        }
 
     return result
 

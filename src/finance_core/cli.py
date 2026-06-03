@@ -20,12 +20,17 @@ from finance_core.config import load_rules_config
 from finance_core.exporters import export_qianji_import_csv, read_qianji_import_template
 from finance_core.matching import find_missing_transactions, reconcile_transactions
 from finance_core.models import (
+    CreditAccountStats,
     Direction,
     MatchLevel,
     MatchResult,
+    OneToOneMatchStats,
     RulesConfig,
     SourceType,
     TransactionRecord,
+    TransactionTreatment,
+    TransferStats,
+    ZeroAmountStats,
 )
 from finance_core.parsers import detect_source, parse_bill_file
 from finance_core.periods import filter_transactions_by_month, parse_month
@@ -35,6 +40,7 @@ from finance_core.rules import (
     resolve_special_policy,
     suggest_category,
 )
+from finance_core.transaction_rules import classify_transaction_treatment
 
 
 def run_reconcile_cli(argv: list[str]) -> int:
@@ -229,6 +235,11 @@ def run_reconcile_cli(argv: list[str]) -> int:
         spending_by_category=spending_by_category,
     )
 
+    # ── 7c. Spec 3.5: Credit, transfer & one-to-one match stats ──────
+    credit_stats, transfer_st, zero_st, o2o_stats = _compute_spec35_stats(
+        external_all, matches, config
+    )
+
     # ── 8. Generate output files ──────────────────────────────────
     month_str = args.month  # already validated as YYYY-MM
     output_files = {
@@ -283,6 +294,10 @@ def run_reconcile_cli(argv: list[str]) -> int:
             spending_by_category=spending_by_category,
             alerts=alerts,
             saving_rate=saving_rate,
+            credit_account_stats=credit_stats,
+            transfer_stats=transfer_st,
+            zero_amount_stats=zero_st,
+            one_to_one_match_stats=o2o_stats,
         )
         report_path = output_dir / output_files["月度财务报告"]
         report_path.write_text(report, encoding="utf-8")
@@ -357,6 +372,27 @@ def run_reconcile_cli(argv: list[str]) -> int:
             spending_by_category_data=spending_by_category,
             saving_rate_data=saving_rate,
             alerts_data=alerts_data,
+            credit_account_stats_data={
+                "huabei_expense_confirmed": credit_stats.huabei_expense_confirmed,
+                "delayed_report_only": credit_stats.delayed_report_only,
+                "manual_source_skipped": credit_stats.manual_source_skipped,
+                "repayment_transfer": credit_stats.repayment_transfer,
+            },
+            transfer_stats_data={
+                "slash_direction_candidates": transfer_st.slash_direction_candidates,
+                "repayment_transfers": transfer_st.repayment_transfers,
+                "fee_expenses": transfer_st.fee_expenses,
+            },
+            zero_amount_stats_data={
+                "external_zero_amount": zero_st.external_zero_amount,
+                "report_only": zero_st.report_only,
+                "included": zero_st.included,
+            },
+            one_to_one_match_stats_data={
+                "matched_external": o2o_stats.matched_external,
+                "unique_qianji_matched": o2o_stats.unique_qianji_matched,
+                "duplicate_prevented": o2o_stats.duplicate_prevented,
+            },
         )
         summary_path = output_dir / output_files["机器可读摘要"]
         summary_path.write_text(
@@ -404,6 +440,26 @@ def run_reconcile_cli(argv: list[str]) -> int:
         )
     print(f"疑似漏记：{len(missing)} 笔，合计 {missing_total} 元")
 
+    # ── Spec 3.5: credit, transfer & one-to-one stats (no raw data) ──
+    if credit_stats.huabei_expense_confirmed > 0:
+        print(f"花呗已确认消费：{credit_stats.huabei_expense_confirmed} 笔")
+    if credit_stats.delayed_report_only > 0:
+        print(f"延期入账/待确认（仅报告）：{credit_stats.delayed_report_only} 笔")
+    if credit_stats.manual_source_skipped > 0:
+        print(f"手动来源跳过（白条/月付）：{credit_stats.manual_source_skipped} 笔")
+    if credit_stats.repayment_transfer > 0:
+        print(f"还款转账：{credit_stats.repayment_transfer} 笔（不进入消费结构）")
+    if transfer_st.slash_direction_candidates > 0:
+        print(f"转账候选（微信 / 方向）：{transfer_st.slash_direction_candidates} 笔")
+    if transfer_st.fee_expenses > 0:
+        print(f"手续费支出：{transfer_st.fee_expenses} 笔")
+    if zero_st.external_zero_amount > 0:
+        print(f"0 元流水：{zero_st.external_zero_amount} 笔（仅报告）")
+    if o2o_stats.duplicate_prevented > 0:
+        print(
+            f"一对一匹配：阻止 {o2o_stats.duplicate_prevented} 次重复匹配"
+        )
+
     # ── Spec03: balance status in terminal (no account names) ──────
     if balance_check.provided:
         status_labels = {
@@ -430,6 +486,120 @@ def run_reconcile_cli(argv: list[str]) -> int:
     )
 
     return 0
+
+
+# ── Spec 3.5 helpers ──────────────────────────────────────────────────────
+
+
+def _compute_spec35_stats(
+    external_all: list[TransactionRecord],
+    matches: list[MatchResult],
+    config: RulesConfig,
+) -> tuple[CreditAccountStats, TransferStats, ZeroAmountStats, OneToOneMatchStats]:
+    """Compute Spec 3.5 statistics from external transactions and matches."""
+    credit = CreditAccountStats()
+    transfer = TransferStats()
+    zero = ZeroAmountStats()
+
+    # Track used qianji IDs from matches
+    used_qianji_ids: set[int] = set()
+    for m in matches:
+        if m.qianji is not None and m.level in (
+            MatchLevel.STRONG,
+            MatchLevel.MEDIUM,
+            MatchLevel.WEAK,
+        ):
+            used_qianji_ids.add(id(m.qianji))
+
+    # One-to-one stats
+    o2o_matched_external = sum(
+        1 for m in matches
+        if m.level in (MatchLevel.STRONG, MatchLevel.MEDIUM, MatchLevel.WEAK)
+    )
+    duplicate_prevented = sum(
+        1 for m in matches
+        if m.level is MatchLevel.UNMATCHED and "已被其他外部流水占用" in m.reason
+    )
+    o2o = OneToOneMatchStats(
+        matched_external=o2o_matched_external,
+        unique_qianji_matched=len(used_qianji_ids),
+        duplicate_prevented=duplicate_prevented,
+    )
+
+    # Classify each external transaction
+    for txn in external_all:
+        treatment = classify_transaction_treatment(txn, config, is_external=True)
+
+        if treatment.treatment_type == "normal_expense":
+            # Check if it's a huabei confirmed expense
+            huabei_account = config.credit_accounts["accounts"].get("huabei", "花呗")
+            if treatment.suggested_account == huabei_account:
+                credit = CreditAccountStats(
+                    huabei_expense_confirmed=credit.huabei_expense_confirmed + 1,
+                    delayed_report_only=credit.delayed_report_only,
+                    manual_source_skipped=credit.manual_source_skipped,
+                    repayment_transfer=credit.repayment_transfer,
+                )
+
+        elif treatment.treatment_type == "delayed_credit":
+            credit = CreditAccountStats(
+                huabei_expense_confirmed=credit.huabei_expense_confirmed,
+                delayed_report_only=credit.delayed_report_only + 1,
+                manual_source_skipped=credit.manual_source_skipped,
+                repayment_transfer=credit.repayment_transfer,
+            )
+
+        elif treatment.treatment_type == "credit_repayment":
+            credit = CreditAccountStats(
+                huabei_expense_confirmed=credit.huabei_expense_confirmed,
+                delayed_report_only=credit.delayed_report_only,
+                manual_source_skipped=credit.manual_source_skipped,
+                repayment_transfer=credit.repayment_transfer + 1,
+            )
+            transfer = TransferStats(
+                slash_direction_candidates=transfer.slash_direction_candidates,
+                repayment_transfers=transfer.repayment_transfers + 1,
+                fee_expenses=transfer.fee_expenses,
+            )
+
+        elif treatment.treatment_type == "manual_source":
+            credit = CreditAccountStats(
+                huabei_expense_confirmed=credit.huabei_expense_confirmed,
+                delayed_report_only=credit.delayed_report_only,
+                manual_source_skipped=credit.manual_source_skipped + 1,
+                repayment_transfer=credit.repayment_transfer,
+            )
+
+        elif treatment.treatment_type == "transfer_candidate":
+            # Only count WeChat slash-direction (NEUTRAL) as slash_direction_candidates.
+            # Keyword-triggered transfer candidates are still excluded from missing
+            # CSV but do NOT increment this counter.
+            is_slash = (
+                txn.source is SourceType.WECHAT
+                and txn.direction is Direction.NEUTRAL
+            )
+            transfer = TransferStats(
+                slash_direction_candidates=transfer.slash_direction_candidates + (1 if is_slash else 0),
+                repayment_transfers=transfer.repayment_transfers,
+                fee_expenses=transfer.fee_expenses,
+            )
+
+        elif treatment.treatment_type == "fee_expense":
+            transfer = TransferStats(
+                slash_direction_candidates=transfer.slash_direction_candidates,
+                repayment_transfers=transfer.repayment_transfers,
+                fee_expenses=transfer.fee_expenses + 1,
+            )
+
+        elif treatment.treatment_type == "zero_amount":
+            policy = config.zero_amount_policy.get("external_zero_amount", "report_only")
+            zero = ZeroAmountStats(
+                external_zero_amount=zero.external_zero_amount + 1,
+                report_only=zero.report_only + (1 if policy in ("report_only", "exclude") else 0),
+                included=zero.included + (1 if policy == "include" else 0),
+            )
+
+    return credit, transfer, zero, o2o
 
 
 # ── Internal helpers ────────────────────────────────────────────────────

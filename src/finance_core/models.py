@@ -178,6 +178,68 @@ class MonthlyAlert:
 
 
 @dataclass(frozen=True)
+class TransactionTreatment:
+    """Result of classifying a transaction's treatment in reconciliation.
+
+    The ``treatment_type`` determines whether and how a transaction enters
+    the missing-import CSV, report statistics, or is excluded entirely.
+    """
+
+    treatment_type: str
+    """One of: normal_expense, delayed_credit, credit_repayment,
+    transfer_candidate, fee_expense, zero_amount, manual_source."""
+
+    suggested_account: str = ""
+    """Suggested Qianji account when treatment overrides the default mapping."""
+
+    suggested_category: str = ""
+    """Suggested Qianji primary category override."""
+
+    suggested_subcategory: str = ""
+    """Suggested Qianji secondary category override."""
+
+    reason: str = ""
+    """Human-readable explanation of the classification."""
+
+
+@dataclass(frozen=True)
+class CreditAccountStats:
+    """Statistics about credit account processing."""
+
+    huabei_expense_confirmed: int = 0
+    delayed_report_only: int = 0
+    manual_source_skipped: int = 0
+    repayment_transfer: int = 0
+
+
+@dataclass(frozen=True)
+class TransferStats:
+    """Statistics about transfer and fee processing."""
+
+    slash_direction_candidates: int = 0
+    repayment_transfers: int = 0
+    fee_expenses: int = 0
+
+
+@dataclass(frozen=True)
+class ZeroAmountStats:
+    """Statistics about zero-amount external transactions."""
+
+    external_zero_amount: int = 0
+    report_only: int = 0
+    included: int = 0
+
+
+@dataclass(frozen=True)
+class OneToOneMatchStats:
+    """Statistics about one-to-one matching constraint."""
+
+    matched_external: int = 0
+    unique_qianji_matched: int = 0
+    duplicate_prevented: int = 0
+
+
+@dataclass(frozen=True)
 class RulesConfig:
     """Immutable rules configuration for reconciliation."""
 
@@ -197,6 +259,15 @@ class RulesConfig:
     weak_match_mode: str = "suggest_only"
     weak_match_max_days: int = 3
     weak_match_min_keyword_length: int = 2
+
+    # ── Spec 3.5: credit accounts ─────────────────────────────────────
+    credit_accounts: dict = None  # type: ignore[assignment]
+
+    # ── Spec 3.5: transfer rules ──────────────────────────────────────
+    transfer_rules: dict = None  # type: ignore[assignment]
+
+    # ── Spec 3.5: zero amount policy ──────────────────────────────────
+    zero_amount_policy: dict = None  # type: ignore[assignment]
 
     def __post_init__(self):
         if self.source_defaults is None:
@@ -244,4 +315,52 @@ class RulesConfig:
                     "手续费": "include_expense",
                     "群收款": "report_only",
                 },
+            )
+        if self.credit_accounts is None:
+            object.__setattr__(
+                self,
+                "credit_accounts",
+                {
+                    "accounts": {
+                        "huabei": "花呗",
+                        "jd_baitiao": "京东白条",
+                        "meituan_monthly": "美团月付",
+                    },
+                    "manual_sources": ["jd_baitiao", "meituan_monthly"],
+                    "delayed_keywords": [
+                        "等待确认收货",
+                        "待入账",
+                        "先用后付",
+                        "确认收货后付款",
+                    ],
+                    "repayment_keywords": [
+                        "还款",
+                        "自动还款",
+                        "主动还款",
+                        "信用购还款",
+                    ],
+                },
+            )
+        if self.transfer_rules is None:
+            object.__setattr__(
+                self,
+                "transfer_rules",
+                {
+                    "slash_direction_as_transfer_candidate": True,
+                    "transfer_keywords": [
+                        "转账",
+                        "提现",
+                        "转入银行卡",
+                        "转出到银行卡",
+                    ],
+                    "fee_keywords": ["手续费", "服务费"],
+                    "fee_category": "手续费",
+                    "fee_subcategory": "",
+                },
+            )
+        if self.zero_amount_policy is None:
+            object.__setattr__(
+                self,
+                "zero_amount_policy",
+                {"external_zero_amount": "report_only"},
             )
