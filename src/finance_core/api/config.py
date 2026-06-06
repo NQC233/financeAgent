@@ -19,3 +19,7 @@ FINANCE_CORE_RETENTION_DAYS: int = int(
     _env("FINANCE_CORE_RETENTION_DAYS", "7")
 )
 FINANCE_CORE_LOG_LEVEL: str = _env("FINANCE_CORE_LOG_LEVEL", "INFO")
+FINANCE_CORE_DATABASE_URL: str = _env(
+    "FINANCE_CORE_DATABASE_URL",
+    "postgresql+asyncpg://finance:finance@localhost:5433/finance_core"
+)

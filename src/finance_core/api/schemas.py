@@ -30,12 +30,28 @@ class ReconcileRequest(BaseModel):
 
 class TaskResponse(BaseModel):
     task_id: str
+    user_id: str = "default"
     month: str
     status: str  # created | files_uploaded | reconciling | completed | failed
     created_at: datetime
     updated_at: datetime
     completed_at: datetime | None = None
     error_message: str | None = None
+
+
+class TaskListItem(BaseModel):
+    """Summary item in a task list."""
+    task_id: str
+    month: str
+    status: str
+    created_at: datetime
+    completed_at: datetime | None = None
+
+
+class TaskListResponse(BaseModel):
+    """Response for GET /api/v1/tasks."""
+    tasks: list[TaskListItem]
+    total: int
 
 
 class FileUploadResponse(BaseModel):

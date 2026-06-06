@@ -1,6 +1,7 @@
 """Business orchestration layer — coordinates finance_core modules for API.
 
 Manages task lifecycle, file storage, and reconciliation execution.
+Uses the database layer for persistence (spec05).
 """
 
 from __future__ import annotations
@@ -10,10 +11,11 @@ import logging
 import random
 import string
 import time
-from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
+
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from finance_core.api.config import FINANCE_CORE_UPLOAD_DIR
 from finance_core.api.file_manager import (
@@ -29,6 +31,8 @@ from finance_core.api.schemas import (
     FileUploadResponse,
     ReconcileResponse,
     ReconcileResultSummary,
+    TaskListItem,
+    TaskListResponse,
     TaskResponse,
 )
 from finance_core.balances import (
@@ -41,6 +45,23 @@ from finance_core.balances import (
     load_balance_input,
 )
 from finance_core.config import load_rules_config
+from finance_core.db.repositories import (
+    _txn_to_record_dict,
+    bulk_create_matches,
+    bulk_create_missing_transactions,
+    bulk_create_transaction_records,
+    create_bill_file,
+    create_monthly_report,
+    create_task,
+    get_bill_file_by_role,
+    get_bill_files_by_task,
+    get_monthly_report_by_task,
+    get_task_by_task_id,
+    get_tasks_by_month,
+    update_task_balance,
+    update_task_result,
+    update_task_status,
+)
 from finance_core.exporters import export_qianji_import_csv, read_qianji_import_template
 from finance_core.matching import find_missing_transactions, reconcile_transactions
 from finance_core.models import (
@@ -73,44 +94,11 @@ _ALLOWED_TRANSITIONS: dict[str, set[str]] = {
     "failed": set(),
 }
 
-
-# ── In-memory task store ────────────────────────────────────────────────────
-
-
-@dataclass
-class TaskState:
-    task_id: str
-    month: str
-    status: str  # created | files_uploaded | reconciling | completed | failed
-    created_at: datetime
-    updated_at: datetime
-    completed_at: datetime | None = None
-    error_message: str | None = None
-    files: dict[str, "FileInfo"] = field(default_factory=dict)
-    balance_text: str | None = None
-    rules_config_dict: dict | None = None
-    result_json: dict | None = None
-
-
-@dataclass
-class FileInfo:
-    file_id: str
-    role: str
-    detected_source: str
-    filename: str
-    saved_path: Path
-    row_count: int
-    uploaded_at: datetime
-
-
-# ── Global task store (in-memory, lost on restart — acceptable for v1) ──────
-
-_tasks: dict[str, TaskState] = {}
+# Expected file roles for a complete task
+_EXPECTED_ROLES = {"qianji_export", "wechat", "alipay", "qianji_import_template"}
 
 
 # ── Helpers ─────────────────────────────────────────────────────────────────
-
-_EXPECTED_ROLES = {"qianji_export", "wechat", "alipay", "qianji_import_template"}
 
 
 def _generate_task_id() -> str:
@@ -127,52 +115,60 @@ def _generate_file_id() -> str:
 
 
 def _now() -> datetime:
-    return datetime.now().replace(microsecond=0)
+    return datetime.now(timezone.utc).replace(microsecond=0)
 
 
-def _transition(task: TaskState, new_status: str) -> None:
-    """Validate and execute a state transition."""
-    allowed = _ALLOWED_TRANSITIONS.get(task.status, set())
+def _validate_transition(current_status: str, new_status: str) -> None:
+    """Validate a state transition."""
+    allowed = _ALLOWED_TRANSITIONS.get(current_status, set())
     if new_status not in allowed:
         raise ValueError(
-            f"任务状态不允许从 {task.status} 转换到 {new_status}"
+            f"任务状态不允许从 {current_status} 转换到 {new_status}"
         )
-    task.status = new_status
-    task.updated_at = _now()
-    if new_status in ("completed", "failed"):
-        task.completed_at = task.updated_at
+
+
+# ── ORM → Response helpers ───────────────────────────────────────────────────
+
+
+def _task_to_response(task) -> TaskResponse:
+    """Convert an ORM Task model to a TaskResponse."""
+    return TaskResponse(
+        task_id=task.task_id,
+        user_id=task.user_id,
+        month=task.month,
+        status=task.status,
+        created_at=task.created_at,
+        updated_at=task.updated_at,
+        completed_at=task.completed_at,
+        error_message=task.error_message,
+    )
 
 
 # ── Public API ──────────────────────────────────────────────────────────────
 
 
-def create_task(month: str) -> TaskResponse:
+async def create_task_service(
+    db: AsyncSession, month: str
+) -> TaskResponse:
     """Create a new reconciliation task.
 
     Raises:
         ValueError: If the month format is invalid.
     """
-    # Validate month format
     from finance_core.periods import parse_month
+
     parse_month(month)
 
     task_id = _generate_task_id()
-    now = _now()
-
-    task = TaskState(
-        task_id=task_id,
-        month=month,
-        status="created",
-        created_at=now,
-        updated_at=now,
-    )
-    _tasks[task_id] = task
+    task = await create_task(db=db, month=month, user_id="default", task_id=task_id)
+    await db.commit()
 
     logger.info("任务已创建 task_id=%s month=%s", task_id, month)
     return _task_to_response(task)
 
 
-def upload_file(
+async def upload_file_service(
+    db: AsyncSession,
     task_id: str,
     filename: str,
     content: bytes,
@@ -193,21 +189,20 @@ def upload_file(
     Raises:
         ValueError: On validation errors.
     """
-    task = _tasks.get(task_id)
+    task = await get_task_by_task_id(db, task_id)
     if task is None:
         raise ValueError(f"任务不存在: {task_id}")
 
     if task.status not in ("created", "files_uploaded"):
         raise ValueError(f"任务状态不允许上传文件: {task.status}")
 
-    # Save file
+    # Save file to disk
     filepath = save_upload(task_id, filename, content)
 
     # Detect source type
     try:
         detected, row_count = detect_and_validate_file(filepath, role)
     except ValueError as e:
-        # Clean up the saved file on detection failure
         try:
             filepath.unlink()
         except OSError:
@@ -218,25 +213,28 @@ def upload_file(
     resolved_role = role if role else _source_to_role(detected)
 
     # Check for duplicate role upload
-    if resolved_role in task.files:
+    existing = await get_bill_file_by_role(db, task_id, resolved_role)
+    if existing is not None:
         logger.warning("重复上传角色 %s task_id=%s", resolved_role, task_id)
         raise ValueError(f"该角色文件已上传: {resolved_role}")
 
     file_id = _generate_file_id()
-    file_info = FileInfo(
+    await create_bill_file(
+        db=db,
+        task_id=task_id,
         file_id=file_id,
         role=resolved_role,
         detected_source=detected.value,
         filename=filename,
-        saved_path=filepath,
         row_count=row_count,
-        uploaded_at=_now(),
     )
-    task.files[resolved_role] = file_info
 
-    # Transition to files_uploaded if all roles present, or at least some
+    # Transition to files_uploaded if in created state
     if task.status == "created":
-        _transition(task, "files_uploaded")
+        _validate_transition(task.status, "files_uploaded")
+        await update_task_status(db, task_id, "files_uploaded")
+
+    await db.commit()
 
     logger.info(
         "文件已上传 task_id=%s role=%s filename=%s row_count=%d",
@@ -248,17 +246,19 @@ def upload_file(
         detected_source=detected.value,
         filename=filename,
         row_count=row_count,
-        uploaded_at=file_info.uploaded_at,
+        uploaded_at=datetime.now(timezone.utc).replace(microsecond=0),
     )
 
 
-def submit_balance(task_id: str, balance_text: str) -> BalanceResponse:
+async def submit_balance_service(
+    db: AsyncSession, task_id: str, balance_text: str
+) -> BalanceResponse:
     """Submit balance text for a task.
 
     Raises:
         ValueError: If task not found or status doesn't allow.
     """
-    task = _tasks.get(task_id)
+    task = await get_task_by_task_id(db, task_id)
     if task is None:
         raise ValueError(f"任务不存在: {task_id}")
 
@@ -270,7 +270,8 @@ def submit_balance(task_id: str, balance_text: str) -> BalanceResponse:
     if balance_snapshot is None:
         raise ValueError("余额文本解析失败")
 
-    task.balance_text = balance_text
+    await update_task_balance(db, task_id, balance_text)
+    await db.commit()
 
     logger.info("余额已提交 task_id=%s accounts=%d liabilities=%d",
                 task_id,
@@ -284,8 +285,10 @@ def submit_balance(task_id: str, balance_text: str) -> BalanceResponse:
     )
 
 
-def trigger_reconcile(
-    task_id: str, rules_config: dict | None = None
+async def trigger_reconcile_service(
+    db: AsyncSession,
+    task_id: str,
+    rules_config: dict | None = None,
 ) -> ReconcileResponse:
     """Trigger reconciliation for a task.
 
@@ -295,19 +298,33 @@ def trigger_reconcile(
     Raises:
         ValueError: If task not found, wrong status, or missing files.
     """
-    task = _tasks.get(task_id)
+    task = await get_task_by_task_id(db, task_id)
     if task is None:
         raise ValueError(f"任务不存在: {task_id}")
 
     if task.status != "files_uploaded":
         raise ValueError(f"任务状态不允许触发对账: {task.status}")
 
+    # Build in-memory file map from DB records
+    bill_files = await get_bill_files_by_task(db, task_id)
+    file_map: dict[str, dict] = {}
+    for bf in bill_files:
+        file_map[bf.role] = {
+            "file_id": bf.file_id,
+            "role": bf.role,
+            "detected_source": bf.detected_source,
+            "filename": bf.filename,
+            "saved_path": task_dir(task_id) / bf.filename,
+            "row_count": bf.row_count,
+            "uploaded_at": bf.uploaded_at,
+        }
+
     # Validate all required files are present
-    missing_roles = _EXPECTED_ROLES - set(task.files.keys())
+    missing_roles = _EXPECTED_ROLES - set(file_map.keys())
     if missing_roles:
         raise ValueError(f"缺少必要文件: {', '.join(sorted(missing_roles))}")
 
-    # ── Pre-validate rules config before entering reconciling state ────
+    # Pre-validate rules config
     if rules_config is not None:
         try:
             config = _build_rules_config_from_dict(rules_config)
@@ -316,19 +333,22 @@ def trigger_reconcile(
     else:
         config = RulesConfig()
 
-    # Update status to reconciling
-    _transition(task, "reconciling")
+    # ── Update status to reconciling (commit immediately) ──────────────
+    _validate_transition(task.status, "reconciling")
+    await update_task_status(db, task_id, "reconciling")
+    await db.commit()
+
     logger.info("对账开始 task_id=%s month=%s", task_id, task.month)
 
     try:
         start_time = time.monotonic()
 
-        # Parse files
-        qianji_all = _parse_task_file(task, "qianji_export")
-        wechat_all = _parse_task_file(task, "wechat")
-        alipay_all = _parse_task_file(task, "alipay")
+        # Parse files (still reads from disk)
+        qianji_all = _parse_file_from_map(file_map, "qianji_export")
+        wechat_all = _parse_file_from_map(file_map, "wechat")
+        alipay_all = _parse_file_from_map(file_map, "alipay")
         template = read_qianji_import_template(
-            str(task.files["qianji_import_template"].saved_path)
+            str(file_map["qianji_import_template"]["saved_path"])
         )
 
         # Filter by month
@@ -341,7 +361,114 @@ def trigger_reconcile(
         matches = reconcile_transactions(qianji_filtered, external_all, config)
         missing = find_missing_transactions(qianji_filtered, external_all, config)
 
-        # Compute statistics (same as CLI)
+        # ── Persist transaction records ────────────────────────────────
+        txn_records = []
+        for role, records in [
+            ("qianji_export", qianji_filtered),
+            ("wechat", wechat_filtered),
+            ("alipay", alipay_filtered),
+        ]:
+            source_label = _role_to_source_label(role)
+            for rec in records:
+                txn_records.append(_txn_to_record_dict(rec))
+        # Override source to match role label
+        idx = 0
+        for role, records in [
+            ("qianji_export", qianji_filtered),
+            ("wechat", wechat_filtered),
+            ("alipay", alipay_filtered),
+        ]:
+            source_label = _role_to_source_label(role)
+            for _ in records:
+                txn_records[idx]["source"] = source_label
+                idx += 1
+
+        created_txns = await bulk_create_transaction_records(
+            db, task_id, txn_records
+        )
+
+        # Build ID lookup: (source, time, amount, counterparty) → DB id
+        # We need to map business TransactionRecord → DB id for matches
+        # Strategy: store in order matching the creation order above
+        qianji_db_ids = [
+            t.id for t in created_txns
+            if t.source == _role_to_source_label("qianji_export")
+        ]
+        external_db_ids = [
+            t.id for t in created_txns
+            if t.source in (
+                _role_to_source_label("wechat"),
+                _role_to_source_label("alipay"),
+            )
+        ]
+
+        # Build qianji → DB id map based on position in filtered list
+        qianji_id_map: dict[int, int] = {}
+        for i, txn in enumerate(qianji_filtered):
+            if i < len(qianji_db_ids):
+                qianji_id_map[id(txn)] = qianji_db_ids[i]
+
+        external_id_map: dict[int, int] = {}
+        for i, txn in enumerate(external_all):
+            if i < len(external_db_ids):
+                external_id_map[id(txn)] = external_db_ids[i]
+
+        # ── Persist matches ────────────────────────────────────────────
+        match_dicts = []
+        for m in matches:
+            ext_db_id = external_id_map.get(id(m.external))
+            qj_db_id = qianji_id_map.get(id(m.qianji)) if m.qianji else None
+            if ext_db_id is None:
+                continue
+            # Convert weak_match_candidates to JSON-safe dicts
+            safe_candidates = None
+            if m.weak_match_candidates:
+                safe_candidates = []
+                for wc in m.weak_match_candidates:
+                    safe_candidates.append({
+                        "external": _txn_to_safe_dict(wc.get("external")) if wc.get("external") else None,
+                        "qianji": _txn_to_safe_dict(wc.get("qianji")) if wc.get("qianji") else None,
+                        "reason": wc.get("reason", ""),
+                    })
+
+            match_dicts.append({
+                "external_txn_id": ext_db_id,
+                "qianji_txn_id": qj_db_id,
+                "match_level": m.level.value,
+                "match_reason": m.reason,
+                "weak_match_candidates": safe_candidates,
+            })
+        await bulk_create_matches(db, task_id, match_dicts)
+
+        # ── Persist missing transactions ───────────────────────────────
+        missing_dicts = []
+        for m in missing:
+            ext_db_id = external_id_map.get(id(m.transaction))
+            if ext_db_id is None:
+                continue
+            missing_dicts.append({
+                "external_txn_id": ext_db_id,
+                "suggested_category": m.suggested_qianji_category,
+                "suggested_subcategory": m.suggested_qianji_subcategory,
+                "suggested_account": m.suggested_account,
+                "suggested_note": m.suggested_note,
+                "treatment_type": "normal_expense",
+                "export_status": "pending",
+            })
+            # Try to classify treatment type
+            txn = m.transaction
+            treatment = classify_transaction_treatment(txn, config, is_external=True)
+            if treatment.treatment_type:
+                missing_dicts[-1]["treatment_type"] = treatment.treatment_type
+                if treatment.suggested_category:
+                    missing_dicts[-1]["suggested_category"] = treatment.suggested_category
+                if treatment.suggested_subcategory:
+                    missing_dicts[-1]["suggested_subcategory"] = treatment.suggested_subcategory
+                if treatment.suggested_account:
+                    missing_dicts[-1]["suggested_account"] = treatment.suggested_account
+        await bulk_create_missing_transactions(db, task_id, missing_dicts)
+
+        # ── Statistics (same as CLI) ───────────────────────────────────
         qianji_stats = _compute_stats(qianji_all, qianji_filtered)
         wechat_stats = _compute_stats(wechat_all, wechat_filtered)
         alipay_stats = _compute_stats(alipay_all, alipay_filtered)
@@ -353,21 +480,12 @@ def trigger_reconcile(
             "unmatched": sum(1 for m in matches if m.level is MatchLevel.UNMATCHED),
         }
 
-        # Special transactions
         special_transactions, special_policy_stats = _collect_special_with_policy(
             qianji_filtered, wechat_filtered, alipay_filtered, config
         )
-
-        # Mapping stats
         mapping_stats = _compute_mapping_stats(missing, config)
-
-        # Category stats
         category_stats = _compute_category_stats(missing)
-
-        # Weak match stats
         weak_match_stats = _compute_weak_match_stats(matches, config)
-
-        # Unmatched reasons
         unmatched_reasons = _compute_unmatched_reasons(matches)
 
         missing_total = str(
@@ -400,12 +518,11 @@ def trigger_reconcile(
             spending_by_category=spending_by_category,
         )
 
-        # Spec 3.5 stats
         credit_stats, transfer_st, zero_st, o2o_stats = _compute_spec35_stats(
             external_all, matches, config
         )
 
-        # Generate output files
+        # ── Generate output files ──────────────────────────────────────
         month_str = task.month
         rd = result_dir(task_id)
         rd.mkdir(parents=True, exist_ok=True)
@@ -419,7 +536,7 @@ def trigger_reconcile(
         # Missing CSV
         csv_path = rd / output_files["missing_csv"]
         csv_content = export_qianji_import_csv(
-            str(task.files["qianji_import_template"].saved_path),
+            str(file_map["qianji_import_template"]["saved_path"]),
             missing,
         )
         csv_path.write_text(csv_content + "\n", encoding="utf-8-sig")
@@ -428,10 +545,11 @@ def trigger_reconcile(
         rules_config_label = (
             "自定义配置" if rules_config is not None else "内置默认规则"
         )
+        input_file_details = _build_input_file_details_from_map(file_map)
         report = build_markdown_report(
             month=month_str,
             processed_at=_now(),
-            input_files=_build_input_file_details(task),
+            input_files=input_file_details,
             qianji_total=qianji_stats["total"],
             qianji_filtered=qianji_stats["filtered"],
             wechat_total=wechat_stats["total"],
@@ -549,15 +667,36 @@ def trigger_reconcile(
             encoding="utf-8",
         )
 
-        task.result_json = summary_json
+        # ── Persist monthly report ─────────────────────────────────────
+        expense_total_val = float(qianji_stats.get("expense_total", 0))
+        income_total_val = float(qianji_stats.get("income_total", 0))
+        missing_amount_val = float(missing_total)
+
+        await create_monthly_report(
+            db=db,
+            task_id=task_id,
+            month=month_str,
+            summary_json=summary_json,
+            missing_csv_path=output_files["missing_csv"],
+            report_md_path=output_files["report_md"],
+            expense_total=expense_total_val,
+            income_total=income_total_val,
+            missing_count=len(missing),
+            missing_amount=missing_amount_val,
+        )
+
+        # ── Update task to completed ───────────────────────────────────
+        _validate_transition("reconciling", "completed")
+        await update_task_result(db, task_id, summary_json)
+        await update_task_status(db, task_id, "completed")
 
         processing_time = round(time.monotonic() - start_time, 2)
 
         # Clean up original files (keep results)
         cleanup_task_files(task_id, keep_results=True)
 
-        # Update to completed
-        _transition(task, "completed")
+        await db.commit()
+
         logger.info(
             "对账完成 task_id=%s month=%s time=%.1fs missing=%d",
             task_id, month_str, processing_time, len(missing),
@@ -583,10 +722,18 @@ def trigger_reconcile(
         )
 
     except Exception as e:
-        # Transition to failed with sanitized error
+        # Rollback any pending DB changes
+        await db.rollback()
+
+        # Update task to failed (in a fresh transaction context)
         error_msg = _sanitize_error(str(e))
-        _transition(task, "failed")
-        task.error_message = error_msg
+        try:
+            await update_task_status(db, task_id, "failed", error_message=error_msg)
+            await db.commit()
+        except Exception:
+            await db.rollback()
+            logger.error("更新失败状态时出错 task_id=%s", task_id)
+
         logger.error("对账失败 task_id=%s error=%s", task_id, error_msg)
         return ReconcileResponse(
             task_id=task_id,
@@ -594,63 +741,98 @@ def trigger_reconcile(
         )
 
 
-def get_task_status(task_id: str) -> TaskResponse | None:
-    """Get current task status."""
-    task = _tasks.get(task_id)
+async def get_task_status_service(
+    db: AsyncSession, task_id: str
+) -> TaskResponse | None:
+    """Get current task status from the database."""
+    task = await get_task_by_task_id(db, task_id)
     if task is None:
         return None
     return _task_to_response(task)
 
 
-def get_reconcile_result(task_id: str) -> dict | None:
-    """Get the reconciliation result JSON summary."""
-    task = _tasks.get(task_id)
-    if task is None or task.result_json is None:
+async def get_reconcile_result_service(
+    db: AsyncSession, task_id: str
+) -> dict | None:
+    """Get the reconciliation result JSON summary.
+
+    First tries the task.result_json field, then falls back to
+    the monthly_report table.
+    """
+    task = await get_task_by_task_id(db, task_id)
+    if task is None:
         return None
-    return task.result_json
+    if task.result_json is not None:
+        return task.result_json
+
+    report = await get_monthly_report_by_task(db, task_id)
+    if report is not None:
+        return report.summary_json
+    return None
 
 
 def get_result_file_path(task_id: str, file_id: str) -> Path | None:
-    """Get the path to a result file for download."""
-    task = _tasks.get(task_id)
-    if task is None:
-        return None
+    """Get the path to a result file for download.
 
+    This remains file-system based since result files are stored on disk.
+    """
     rd = result_dir(task_id)
 
-    # file_id can be one of: missing_csv, report_md, summary_json
     file_map = {
-        "missing_csv": f"missing-qianji-import-{task.month}.csv",
-        "report_md": f"reconcile-report-{task.month}.md",
-        "summary_json": f"summary-{task.month}.json",
+        "missing_csv": None,   # need month for exact filename, try glob
+        "report_md": None,
+        "summary_json": None,
     }
 
-    if file_id not in file_map:
-        # Try looking up by direct filename
-        filepath = rd / file_id
-        if filepath.exists():
-            return filepath
-        return None
+    # Try exact matches from the result directory
+    for f in rd.glob("*"):
+        if f.name.startswith("missing-qianji-import-"):
+            file_map["missing_csv"] = f
+        elif f.name.startswith("reconcile-report-"):
+            file_map["report_md"] = f
+        elif f.name.startswith("summary-"):
+            file_map["summary_json"] = f
 
-    filepath = rd / file_map[file_id]
+    if file_id in file_map and file_map[file_id] is not None:
+        return file_map[file_id]
+
+    # Fallback: try direct filename
+    filepath = rd / file_id
     if filepath.exists():
         return filepath
     return None
 
 
+async def list_tasks_service(
+    db: AsyncSession,
+    month: str | None = None,
+) -> TaskListResponse:
+    """List tasks, optionally filtered by month."""
+    if month is not None:
+        tasks = await get_tasks_by_month(db, month)
+    else:
+        # List all tasks ordered by created_at desc
+        from sqlalchemy import select
+        from finance_core.db.models import Task as TaskDB
+        result = await db.execute(
+            select(TaskDB).order_by(TaskDB.created_at.desc())
+        )
+        tasks = list(result.scalars().all())
+
+    items = [
+        TaskListItem(
+            task_id=t.task_id,
+            month=t.month,
+            status=t.status,
+            created_at=t.created_at,
+            completed_at=t.completed_at,
+        )
+        for t in tasks
+    ]
+    return TaskListResponse(tasks=items, total=len(items))
+
+
 # ── Internal helpers ────────────────────────────────────────────────────────
-
-
-def _task_to_response(task: TaskState) -> TaskResponse:
-    return TaskResponse(
-        task_id=task.task_id,
-        month=task.month,
-        status=task.status,
-        created_at=task.created_at,
-        updated_at=task.updated_at,
-        completed_at=task.completed_at,
-        error_message=task.error_message,
-    )
 
 
 def _source_to_role(source: SourceType) -> str:
@@ -663,18 +845,31 @@ def _source_to_role(source: SourceType) -> str:
     return role_map[source]
 
 
-def _parse_task_file(task: TaskState, role: str) -> list[TransactionRecord]:
-    """Parse a task's uploaded file by role."""
-    file_info = task.files.get(role)
-    if file_info is None:
+def _role_to_source_label(role: str) -> str:
+    """Map a file role to the source label used in transaction_record.source."""
+    mapping = {
+        "qianji_export": "qianji_export",
+        "wechat": "wechat",
+        "alipay": "alipay",
+        "qianji_import_template": "qianji_import_template",
+    }
+    return mapping.get(role, role)
+
+
+def _parse_file_from_map(
+    file_map: dict[str, dict], role: str
+) -> list[TransactionRecord]:
+    """Parse a task's uploaded file from the file_map."""
+    info = file_map.get(role)
+    if info is None:
         raise ValueError(f"缺少文件角色: {role}")
-    return parse_bill_file(str(file_info.saved_path))
+    return parse_bill_file(str(info["saved_path"]))
 
 
 def _build_rules_config_from_dict(data: dict) -> RulesConfig:
     """Build a RulesConfig from a JSON dict (validates through config module)."""
-    # Write to temp file and use existing loader
     import tempfile
+
     with tempfile.NamedTemporaryFile(
         mode="w", suffix=".json", delete=False, encoding="utf-8"
     ) as f:
@@ -686,8 +881,10 @@ def _build_rules_config_from_dict(data: dict) -> RulesConfig:
         Path(temp_path).unlink(missing_ok=True)
 
 
-def _build_input_file_details(task: TaskState) -> list[dict[str, str]]:
-    """Build input file details for the report."""
+def _build_input_file_details_from_map(
+    file_map: dict[str, dict],
+) -> list[dict[str, str]]:
+    """Build input file details for the report from the file_map."""
     role_labels = {
         "qianji_export": "钱迹导出账单",
         "wechat": "微信账单",
@@ -701,39 +898,53 @@ def _build_input_file_details(task: TaskState) -> list[dict[str, str]]:
         "qianji_import_template": "钱迹导入模板",
     }
     details = []
-    for role, info in task.files.items():
+    for role, info in file_map.items():
         details.append({
             "role": role_labels.get(role, role),
-            "filename": info.filename,
-            "detected": source_labels.get(info.detected_source, info.detected_source),
+            "filename": info["filename"],
+            "detected": source_labels.get(info["detected_source"], info["detected_source"]),
             "status": "✓",
         })
     return details
 
 
+def _txn_to_safe_dict(txn) -> dict:
+    """Convert a TransactionRecord to a JSON-safe dict."""
+    from decimal import Decimal
+
+    raw_safe = {}
+    if txn.raw_data:
+        for k, v in txn.raw_data.items():
+            if isinstance(v, Decimal):
+                raw_safe[k] = float(v)
+            elif hasattr(v, "isoformat"):
+                raw_safe[k] = v.isoformat()
+            else:
+                raw_safe[k] = v
+    else:
+        raw_safe = None
+
+    return {
+        "source": txn.source.value if hasattr(txn.source, "value") else str(txn.source),
+        "transaction_time": txn.transaction_time.isoformat() if hasattr(txn.transaction_time, "isoformat") else str(txn.transaction_time),
+        "amount": float(txn.amount) if isinstance(txn.amount, Decimal) else txn.amount,
+        "direction": txn.direction.value if hasattr(txn.direction, "value") else str(txn.direction),
+        "account_name": txn.account_name,
+        "counterparty": txn.counterparty,
+        "category": txn.category,
+        "subcategory": txn.subcategory,
+        "description": txn.description,
+        "special_type": txn.special_type,
+        "raw_data": raw_safe,
+    }
+
+
 def _sanitize_error(error_msg: str) -> str:
-    """Sanitize error messages to avoid exposing sensitive data.
-
-    Strips absolute file paths and removes raw field-values that may
-    contain counterparty, description, account names, order numbers,
-    bank card numbers, or balance values leaked by downstream modules.
-
-    This is a defense-in-depth measure; core modules already sanitize
-    their error messages, but any leak is caught here before reaching
-    the API response.
-    """
+    """Sanitize error messages to avoid exposing sensitive data."""
     import re
 
-    # Remove absolute paths — keep only the final path component
     error_msg = re.sub(r"(?:/[^\s]*)+/([^/\s]+)", r"\1", error_msg)
 
-    # Strip known sensitive CSV/JSON field patterns that might leak
-    # e.g. "dict contains fields not in fieldnames: 'xxx'" is safe
-    # but raw content dumps are not.  Remove long quoted strings
-    # that look like they could be counterparty, data dumps, etc.
-    # (Whitelist short, safe patterns from our own error messages.)
-
-    # Remove Python repr/str dumps of dicts/lists containing sensitive keys
     sensitive_key_pattern = (
         r"'(?:交易对方|商户单号|交易单号|交易订单号|商家订单号|"
         r"对方账号|备注|商品说明|商品|账户[12]|银行卡号)'"
@@ -789,8 +1000,8 @@ def _compute_mapping_stats(
     config: RulesConfig,
 ) -> dict[str, int]:
     stats = {"exact": 0, "contains": 0, "source_default": 0, "fallback_default": 0}
-    for m in missing:
-        result = map_account(m.transaction, config)
+    for m_item in missing:
+        result = map_account(m_item.transaction, config)
         key = result.match_type
         if key in stats:
             stats[key] += 1
@@ -801,7 +1012,7 @@ def _compute_mapping_stats(
 
 def _compute_category_stats(missing: list) -> dict[str, int]:
     matched = sum(
-        1 for m in missing if m.suggested_qianji_category != "待分类"
+        1 for m_item in missing if m_item.suggested_qianji_category != "待分类"
     )
     return {
         "matched": matched,
@@ -813,8 +1024,8 @@ def _compute_weak_match_stats(
     matches: list[MatchResult],
     config: RulesConfig,
 ) -> dict[str, int]:
-    confirmed = sum(1 for m in matches if m.level is MatchLevel.WEAK)
-    candidates = sum(len(m.weak_match_candidates) for m in matches)
+    confirmed = sum(1 for m_item in matches if m_item.level is MatchLevel.WEAK)
+    candidates = sum(len(m_item.weak_match_candidates) for m_item in matches)
     return {
         "candidates": candidates,
         "confirmed": confirmed,
@@ -823,10 +1034,11 @@ def _compute_weak_match_stats(
 
 def _compute_unmatched_reasons(matches: list[MatchResult]) -> list[dict]:
     from collections import Counter
+
     reason_counts: Counter = Counter()
-    for m in matches:
-        if m.level is MatchLevel.UNMATCHED:
-            if "弱匹配候选" in m.reason:
+    for m_item in matches:
+        if m_item.level is MatchLevel.UNMATCHED:
+            if "弱匹配候选" in m_item.reason:
                 reason_counts["存在弱匹配候选但未确认"] += 1
             else:
                 reason_counts["未找到匹配的钱迹流水"] += 1
@@ -847,21 +1059,21 @@ def _compute_spec35_stats(
     zero = ZeroAmountStats()
 
     used_qianji_ids: set[int] = set()
-    for m in matches:
-        if m.qianji is not None and m.level in (
+    for m_item in matches:
+        if m_item.qianji is not None and m_item.level in (
             MatchLevel.STRONG,
             MatchLevel.MEDIUM,
             MatchLevel.WEAK,
         ):
-            used_qianji_ids.add(id(m.qianji))
+            used_qianji_ids.add(id(m_item.qianji))
 
     o2o_matched_external = sum(
-        1 for m in matches
-        if m.level in (MatchLevel.STRONG, MatchLevel.MEDIUM, MatchLevel.WEAK)
+        1 for m_item in matches
+        if m_item.level in (MatchLevel.STRONG, MatchLevel.MEDIUM, MatchLevel.WEAK)
     )
     duplicate_prevented = sum(
-        1 for m in matches
-        if m.level is MatchLevel.UNMATCHED and "已被其他外部流水占用" in m.reason
+        1 for m_item in matches
+        if m_item.level is MatchLevel.UNMATCHED and "已被其他外部流水占用" in m_item.reason
     )
     o2o = OneToOneMatchStats(
         matched_external=o2o_matched_external,

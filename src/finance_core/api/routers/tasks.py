@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import logging
-from pathlib import Path
 
-from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from finance_core.api.schemas import (
     BalanceResponse,
@@ -16,17 +16,20 @@ from finance_core.api.schemas import (
     ReconcileRequest,
     ReconcileResponse,
     TaskCreateRequest,
+    TaskListResponse,
     TaskResponse,
 )
 from finance_core.api.services import (
-    create_task,
-    get_reconcile_result,
+    create_task_service,
+    get_reconcile_result_service,
     get_result_file_path,
-    get_task_status,
-    submit_balance,
-    trigger_reconcile,
-    upload_file,
+    get_task_status_service,
+    list_tasks_service,
+    submit_balance_service,
+    trigger_reconcile_service,
+    upload_file_service,
 )
+from finance_core.db.database import get_db
 
 logger = logging.getLogger(__name__)
 
@@ -54,12 +57,27 @@ def _http_error(status_code: int, detail: str, error_type: str) -> HTTPException
         400: {"model": ErrorResponse, "description": "Bad request"},
     },
 )
-async def create_task_endpoint(req: TaskCreateRequest):
+async def create_task_endpoint(
+    req: TaskCreateRequest,
+    db: AsyncSession = Depends(get_db),
+):
     """Create a new reconciliation task."""
     try:
-        return create_task(req.month)
+        return await create_task_service(db, req.month)
     except ValueError as e:
         raise _http_error(400, str(e), "bad_request")
+
+
+@router.get(
+    "/tasks",
+    response_model=TaskListResponse,
+)
+async def list_tasks_endpoint(
+    month: str | None = Query(default=None, description="筛选月份 YYYY-MM"),
+    db: AsyncSession = Depends(get_db),
+):
+    """List tasks, optionally filtered by month."""
+    return await list_tasks_service(db, month)
 
 
 @router.post(
@@ -77,25 +95,25 @@ async def upload_file_endpoint(
     task_id: str,
     file: UploadFile = File(...),
     role: str | None = Form(default=None),
+    db: AsyncSession = Depends(get_db),
 ):
     """Upload a bill file for a task.
 
     - **role**: Optional file role (qianji_export, wechat, alipay, qianji_import_template).
     If omitted, the source is auto-detected.
     """
-    # Validate role if provided
     if role is not None and role not in (
         "qianji_export", "wechat", "alipay", "qianji_import_template"
     ):
         raise _http_error(400, f"未知文件角色: {role}", "bad_request")
 
-    # Read file content once
     content = await file.read()
     if not content or len(content) == 0:
         raise _http_error(400, "文件为空", "bad_request")
 
     try:
-        return upload_file(
+        return await upload_file_service(
+            db=db,
             task_id=task_id,
             filename=file.filename or "uploaded_file",
             content=content,
@@ -122,10 +140,14 @@ async def upload_file_endpoint(
         404: {"model": ErrorResponse, "description": "Task not found"},
     },
 )
-async def submit_balance_endpoint(task_id: str, req: BalanceSubmitRequest):
+async def submit_balance_endpoint(
+    task_id: str,
+    req: BalanceSubmitRequest,
+    db: AsyncSession = Depends(get_db),
+):
     """Submit balance text for a task."""
     try:
-        return submit_balance(task_id, req.balance_text)
+        return await submit_balance_service(db, task_id, req.balance_text)
     except ValueError as e:
         msg = str(e)
         if "任务不存在" in msg:
@@ -145,14 +167,18 @@ async def submit_balance_endpoint(task_id: str, req: BalanceSubmitRequest):
         500: {"model": ErrorResponse, "description": "Internal error"},
     },
 )
-async def trigger_reconcile_endpoint(task_id: str, req: ReconcileRequest | None = None):
+async def trigger_reconcile_endpoint(
+    task_id: str,
+    req: ReconcileRequest | None = None,
+    db: AsyncSession = Depends(get_db),
+):
     """Trigger reconciliation for a task.
 
     Optionally accepts a custom rules_config JSON object.
     """
     try:
         rules_config = req.rules_config if req else None
-        result = trigger_reconcile(task_id, rules_config)
+        result = await trigger_reconcile_service(db, task_id, rules_config)
         if result.status == "failed":
             raise _http_error(500, "对账处理失败", "internal_error")
         return result
@@ -174,9 +200,12 @@ async def trigger_reconcile_endpoint(task_id: str, req: ReconcileRequest | None 
         404: {"model": ErrorResponse, "description": "Task not found"},
     },
 )
-async def get_task_endpoint(task_id: str):
+async def get_task_endpoint(
+    task_id: str,
+    db: AsyncSession = Depends(get_db),
+):
     """Get task status."""
-    result = get_task_status(task_id)
+    result = await get_task_status_service(db, task_id)
     if result is None:
         raise _http_error(404, f"任务不存在: {task_id}", "not_found")
     return result
@@ -188,12 +217,14 @@ async def get_task_endpoint(task_id: str):
         404: {"model": ErrorResponse, "description": "Task not found"},
     },
 )
-async def get_task_result_endpoint(task_id: str):
+async def get_task_result_endpoint(
+    task_id: str,
+    db: AsyncSession = Depends(get_db),
+):
     """Get reconciliation result summary (JSON)."""
-    result = get_reconcile_result(task_id)
+    result = await get_reconcile_result_service(db, task_id)
     if result is None:
-        # Check if task exists
-        task = get_task_status(task_id)
+        task = await get_task_status_service(db, task_id)
         if task is None:
             raise _http_error(404, f"任务不存在: {task_id}", "not_found")
         raise _http_error(
@@ -210,13 +241,16 @@ async def get_task_result_endpoint(task_id: str):
         404: {"model": ErrorResponse, "description": "File not found"},
     },
 )
-async def download_result_file_endpoint(task_id: str, file_id: str):
+async def download_result_file_endpoint(
+    task_id: str,
+    file_id: str,
+    db: AsyncSession = Depends(get_db),
+):
     """Download a result file.
 
     Valid file_id values: missing_csv, report_md, summary_json.
     """
-    # Verify task exists
-    task = get_task_status(task_id)
+    task = await get_task_status_service(db, task_id)
     if task is None:
         raise _http_error(404, f"任务不存在: {task_id}", "not_found")
 
@@ -227,7 +261,6 @@ async def download_result_file_endpoint(task_id: str, file_id: str):
     if filepath is None or not filepath.exists():
         raise _http_error(404, f"文件不存在: {file_id}", "not_found")
 
-    # Determine media type
     media_type = "application/octet-stream"
     if filepath.suffix == ".csv":
         media_type = "text/csv"

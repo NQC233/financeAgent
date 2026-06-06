@@ -17,6 +17,7 @@ from finance_core.api.config import (
 )
 from finance_core.api.file_manager import cleanup_expired_tasks, ensure_upload_dir
 from finance_core.api.routers.tasks import router as tasks_router
+from finance_core.db.database import check_db_connection, dispose_engine
 
 # ── Logging ─────────────────────────────────────────────────────────────────
 
@@ -33,12 +34,23 @@ logger = logging.getLogger("finance_core.api")
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Application lifecycle: create upload dir on startup, clean expired on shutdown."""
+    """Application lifecycle: create upload dir, verify DB on startup,
+    clean expired on shutdown."""
     # Startup
     ensure_upload_dir()
-    logger.info("API 服务启动 upload_dir=%s", FINANCE_CORE_HOST)
+
+    # Verify database connection
+    db_ok = await check_db_connection()
+    if db_ok:
+        logger.info("API 服务启动 database=connected upload_dir=%s",
+                    FINANCE_CORE_HOST)
+    else:
+        logger.warning("API 服务启动 database=disconnected — 继续运行但数据库功能不可用")
+
     yield
+
     # Shutdown
+    await dispose_engine()
     cleaned = cleanup_expired_tasks()
     if cleaned > 0:
         logger.info("清理超期文件: %d 个任务目录", cleaned)
@@ -90,8 +102,12 @@ async def global_exception_handler(request: Request, exc: Exception):
 
 @app.get("/health")
 async def health_check():
-    """Health check endpoint."""
-    return {"status": "ok"}
+    """Health check endpoint — includes database connection status."""
+    db_ok = await check_db_connection()
+    return {
+        "status": "ok" if db_ok else "degraded",
+        "database": "connected" if db_ok else "disconnected",
+    }
 
 
 # ── CLI entry point ─────────────────────────────────────────────────────────

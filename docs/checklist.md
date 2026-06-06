@@ -12,3 +12,5 @@
 - [x] 阶段 3.5：信用账户、还款转账与手续费规则增强。
 - [x] 编写并确认阶段 4 Spec：FastAPI 服务化。
 - [x] 阶段 4：FastAPI 服务化。
+- [x] 编写并确认阶段 5 Spec：PostgreSQL 持久化。
+- [x] 阶段 5：PostgreSQL 持久化。
