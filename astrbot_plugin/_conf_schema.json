@@ -1,0 +1,14 @@
+{
+  "finance_core_url": {
+    "type": "string",
+    "description": "finance-core 服务地址",
+    "hint": "例如 http://localhost:8900 或 http://finance-core:8900（Docker 网络）",
+    "default": "http://localhost:8900"
+  },
+  "finance_core_timeout": {
+    "type": "int",
+    "description": "API 请求超时（秒）",
+    "hint": "对账计算可能耗时较长，建议不低于 120 秒",
+    "default": 180
+  }
+}

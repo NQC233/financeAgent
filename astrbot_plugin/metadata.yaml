@@ -1,0 +1,9 @@
+name: finance_reconcile
+display_name: 财务核对助手
+description: 个人财务对账机器人插件 — 支持通过 QQ 上传账单、提交余额、触发对账并获取结果
+version: 0.1.0
+author: finance-agent
+astrbot_version: ">=3.5"
+support_platforms:
+  - aiocqhttp
+repo: ""

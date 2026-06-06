@@ -14,3 +14,4 @@
 - [x] 阶段 4：FastAPI 服务化。
 - [x] 编写并确认阶段 5 Spec：PostgreSQL 持久化。
 - [x] 阶段 5：PostgreSQL 持久化。
+- [x] 编写并确认阶段 6 Spec：AstrBot 插件与 QQ 手动上传模式。
